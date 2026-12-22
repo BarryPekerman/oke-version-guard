@@ -78,6 +78,29 @@ mapfile -t NODE_POOLS < <(oci ce node-pool list --cluster-id "$OCI_CLUSTER_ID" -
 [ "${#NODE_POOLS[@]}" -gt 0 ] || die "No node pool found; aborting."
 log "Node pools: ${NODE_POOLS[*]}"
 
+# OS line of an OKE worker image ("Oracle-Linux-8.10-aarch64-2026.08.14-0-OKE-1.35.2-1820"
+# -> "Oracle-Linux-8.10-aarch64"), or "" for a plain platform image.
+oke_os_prefix() { [[ "$1" =~ ^(.+)-[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9]+-OKE- ]] && printf '%s' "${BASH_REMATCH[1]}" || true; }
+# Newest OKE image id for TARGET on an OS line. Option id "all" lists every version;
+# the cluster's own id lists only versions up to its current control plane.
+oke_image() {
+  oci ce node-pool-options get --node-pool-option-id "$1" "${R[@]}" --output json \
+    | jq -r --arg p "$2-" --arg k "-OKE-${TARGET_VERSION#v}-" \
+        '[.data.sources[] | select((."source-name" | startswith($p)) and (."source-name" | contains($k)))]
+         | sort_by(."source-name") | last | ."image-id" // empty'
+}
+
+# --- Preflight: an OKE worker image for TARGET must exist before the control plane moves ---
+# OCI can list a version for control planes before it publishes its worker images; without
+# this, the run would upgrade the control plane and then stop at the node pool step.
+for pool in "${NODE_POOLS[@]}"; do
+  img_id=$(oci ce node-pool get --node-pool-id "$pool" "${R[@]}" --query 'data."node-source-details"."image-id"' --raw-output)
+  os_prefix=$(oke_os_prefix "$(ociv compute image get --image-id "$img_id" "${R[@]}" --query 'data."display-name"')")
+  [ -z "$os_prefix" ] && continue
+  [ -n "$(oke_image all "$os_prefix")" ] \
+    || die "No $os_prefix OKE worker image for $TARGET_VERSION yet; aborting before touching the cluster."
+done
+
 pool_nodes() { # "<node-ocid> <private-ip> <k8s-version>" per live node
   # OKE keeps DELETED nodes in the pool's node list for a while after cycling.
   oci ce node-pool get --node-pool-id "$1" "${R[@]}" --output json \
@@ -146,12 +169,9 @@ for pool in "${NODE_POOLS[@]}"; do
   src=$(oci ce node-pool get --node-pool-id "$pool" "${R[@]}" --query 'data."node-source-details"' --output json)
   img_name=$(ociv compute image get --image-id "$(jq -r '."image-id"' <<<"$src")" "${R[@]}" --query 'data."display-name"')
   extra=()
-  if [[ "$img_name" =~ ^(.+)-[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9]+-OKE- ]]; then
-    os_prefix="${BASH_REMATCH[1]}"   # e.g. Oracle-Linux-8.10-aarch64
-    new_img=$(oci ce node-pool-options get --node-pool-option-id "$OCI_CLUSTER_ID" "${R[@]}" --output json \
-      | jq -r --arg p "$os_prefix-" --arg k "-OKE-${TARGET_VERSION#v}-" \
-          '[.data.sources[] | select((."source-name" | startswith($p)) and (."source-name" | contains($k)))]
-           | sort_by(."source-name") | last | ."image-id" // empty')
+  os_prefix=$(oke_os_prefix "$img_name")
+  if [ -n "$os_prefix" ]; then
+    new_img=$(oke_image "$OCI_CLUSTER_ID" "$os_prefix")
     [ -n "$new_img" ] || die "No $os_prefix OKE image for $TARGET_VERSION in node-pool-options; aborting."
     log "Node image: $img_name -> $new_img"
     extra=(--node-source-details "$(jq -c --arg i "$new_img" \
