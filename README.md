@@ -39,6 +39,8 @@ weekly cron ──► check-version.sh ──► OK  → done
 - **Fails closed.** Any unhealthy state (cluster not ACTIVE, a node not Ready,
   bad `/readyz`, Pending/crash-looping pods) aborts before touching anything; a
   failed drain uncordons the node and aborts before deleting it.
+  It also aborts if OCI lists the target for control planes but hasn't published
+  its OKE worker image yet, before the control plane moves.
 - **OKE worker images.** Pools booting an OKE image (`…-OKE-1.34.2-…`) can't take a
   version-only update, so the node-pool step swaps to the newest OKE image for the
   target on the same OS line, keeping the boot volume size.
